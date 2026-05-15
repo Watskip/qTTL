@@ -321,12 +321,12 @@ def cli() -> argparse.Namespace:
     parser.add_argument(
         "--rate",
         default=DEFAULT_RATE,
-        help=f"Speaking rate adjustment (default: {DEFAULT_RATE})",
+        help="Speaking rate adjustment, e.g. -5%% or +10%% (default: -5%%)",
     )
     parser.add_argument(
         "--pitch",
         default=DEFAULT_PITCH,
-        help=f"Pitch adjustment (default: {DEFAULT_PITCH})",
+        help="Pitch adjustment in Hz, e.g. -3Hz or +5Hz (default: -3Hz)",
     )
     parser.add_argument(
         "--list-voices",
