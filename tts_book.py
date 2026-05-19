@@ -330,6 +330,35 @@ def _output_filename(index: int, title: str) -> str:
     return f"chapter_{index:02d}_{safe}.mp3"
 
 
+def _text_filename(index: int, title: str) -> str:
+    safe = _sanitize_title(title)
+    return f"chapter_{index:02d}_{safe}.txt"
+
+
+def _write_chapter_texts(chapters: List[Chapter], out_dir: Path) -> None:
+    """Write each chapter's text as a .txt file and a chapters.txt index.
+
+    Done BEFORE audio synthesis so the user can review what will be read.
+    """
+    # Per-chapter text files
+    for i, ch in enumerate(chapters, 1):
+        txt_path = out_dir / _text_filename(i, ch.title)
+        # Use a header so the file is self-describing
+        content = f"# {ch.title}\n\n{ch.text}\n"
+        txt_path.write_text(content, encoding="utf-8")
+
+    # Index / table of contents
+    index_path = out_dir / "chapters.txt"
+    lines = [f"Table of contents — {len(chapters)} chapter(s)\n"]
+    for i, ch in enumerate(chapters, 1):
+        char_count = len(ch.text)
+        lines.append(f"{i:02d}. {ch.title}  ({char_count:,} chars)")
+        lines.append(f"    text:  {_text_filename(i, ch.title)}")
+        lines.append(f"    audio: {_output_filename(i, ch.title)}")
+        lines.append("")
+    index_path.write_text("\n".join(lines), encoding="utf-8")
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -369,6 +398,12 @@ def cli() -> argparse.Namespace:
         "--dry-run",
         action="store_true",
         help="Extract and print chapter list without synthesizing audio",
+    )
+    parser.add_argument(
+        "--text-only",
+        action="store_true",
+        help="Write chapter .txt files and chapters.txt index, then exit "
+        "(no audio synthesis)",
     )
     return parser.parse_args()
 
@@ -415,6 +450,15 @@ async def _run(args: argparse.Namespace) -> None:
     print(f"Chapters detected: {len(chapters)}")
     print(f"Voice: {args.voice}  rate={args.rate}  pitch={args.pitch}")
     print(f"Output: {out_dir}\n")
+
+    # Write per-chapter .txt files + chapters.txt index BEFORE audio synthesis
+    # so the user can preview content immediately.
+    _write_chapter_texts(chapters, out_dir)
+    print(f"Wrote {len(chapters)} text file(s) and chapters.txt to {out_dir}\n")
+
+    if args.text_only:
+        print("--text-only: skipping audio synthesis.")
+        return
 
     for i, chapter in enumerate(chapters, 1):
         filename = _output_filename(i, chapter.title)
