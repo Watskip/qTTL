@@ -18,6 +18,13 @@ from typing import List
 import fitz  # PyMuPDF
 import edge_tts
 
+# Ensure Unicode output on Windows consoles (cp1252 chokes on → and accents)
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except (AttributeError, OSError):
+    pass
+
 
 # ---------------------------------------------------------------------------
 # Data model
@@ -70,42 +77,65 @@ def clean_text(raw: str) -> str:
 # ---------------------------------------------------------------------------
 
 _CHAPTER_RE = re.compile(
-    r"^(cap[íi]tulo|chapter|parte|part|secci[oó]n|section)\s+[\dIVXLCivxlc]+",
+    r"^(cap[íi]tulo|chapter|parte|part)\s+[\dIVXLCivxlc]+",
     re.IGNORECASE | re.MULTILINE,
 )
-_NUMBERED_HEADING = re.compile(r"^\d{1,3}\.\s+\w", re.MULTILINE)
-_ROMAN_HEADING = re.compile(r"^[IVXLCivxlc]{1,6}\.\s+\w", re.MULTILINE)
 
 
 def _is_heading(block: dict) -> bool:
+    """True if this block starts a new chapter."""
+    size = block["size"]
+    body = block["body_size"]
+    max_size = block.get("max_size", size)
+    text = block["text"].strip()
+    if not text:
+        return False
+    # Top-tier heading: within 10% of the largest font in the document AND
+    # comfortably above body text. This filters out section sub-headings.
+    if size >= max_size * 0.9 and size >= body * 1.3:
+        return True
+    # Explicit chapter markers ("Capítulo N", "Chapter N", "Parte N")
+    first_line = text.split("\n")[0].strip()
+    if _CHAPTER_RE.match(first_line):
+        return True
+    return False
+
+
+def _is_subheading(block: dict) -> bool:
+    """True if this block is a title-continuation (bigger than body but not a chapter)."""
     size = block["size"]
     body = block["body_size"]
     text = block["text"].strip()
     if not text:
         return False
-    if size >= body * 1.2:
-        return True
-    first_line = text.split("\n")[0]
-    if _CHAPTER_RE.match(first_line):
-        return True
-    if _NUMBERED_HEADING.match(first_line):
-        return True
-    if _ROMAN_HEADING.match(first_line):
-        return True
-    return False
+    return size > body * 1.15 and not _is_heading(block)
+
+
+def _heading_title(text: str, max_len: int = 100) -> str:
+    # Join all whitespace runs (including internal newlines) into single spaces
+    return " ".join(text.split())[:max_len].strip()
 
 
 def detect_chapters(blocks: List[dict]) -> List[Chapter]:
     chapters: List[Chapter] = []
     current: Chapter | None = None
+    in_title = False  # Are we still accumulating the current chapter's title?
 
     for block in blocks:
         if _is_heading(block):
             if current is not None:
                 chapters.append(current)
-            title = block["text"].split("\n")[0].strip()
-            current = Chapter(title=title)
+            current = Chapter(title=_heading_title(block["text"]))
+            in_title = True
+        elif in_title and current is not None and _is_subheading(block):
+            # Subtitle / descriptive title following a chapter heading.
+            # First subtitle gets an em-dash separator; later fragments
+            # are wrapped lines of the same subtitle and just get a space.
+            extra = _heading_title(block["text"])
+            sep = " — " if " — " not in current.title else " "
+            current.title = _heading_title(current.title + sep + extra)
         else:
+            in_title = False
             if current is None:
                 current = Chapter(title="full_book")
             current.text += block["text"] + "\n"
@@ -153,8 +183,10 @@ def _extract_blocks(doc: fitz.Document) -> List[dict]:
             raw_blocks.append({"text": "".join(text_parts), "size": avg_size})
 
     body_size = statistics.median(all_sizes) if all_sizes else 12.0
+    max_size = max(all_sizes) if all_sizes else body_size
     for b in raw_blocks:
         b["body_size"] = body_size
+        b["max_size"] = max_size
 
     return raw_blocks
 
@@ -185,7 +217,7 @@ def parse_pdf(pdf_path: str) -> List[Chapter]:
 # ---------------------------------------------------------------------------
 
 DEFAULT_VOICE = "es-MX-JorgeNeural"
-DEFAULT_RATE = "-5%"
+DEFAULT_RATE = "-15%"
 DEFAULT_PITCH = "-3Hz"
 _MAX_CHARS = 4500
 
@@ -321,7 +353,7 @@ def cli() -> argparse.Namespace:
     parser.add_argument(
         "--rate",
         default=DEFAULT_RATE,
-        help="Speaking rate adjustment, e.g. -5%% or +10%% (default: -5%%)",
+        help="Speaking rate adjustment, e.g. -15%% or +10%% (default: -15%%)",
     )
     parser.add_argument(
         "--pitch",
