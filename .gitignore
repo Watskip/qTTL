@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.log
+books/audio/
+books/*.pdf
+.pytest_cache/
