@@ -62,10 +62,136 @@ _HYPHEN_BREAK = re.compile(r"(\w+)-\n(\w+)")
 _WHITESPACE = re.compile(r"[ \t]+")
 _MULTI_NEWLINE = re.compile(r"\n{3,}")
 
+# URLs and ISBN-style identifiers are TTS noise — strip them outright.
+_URL_RE = re.compile(r"https?://\S+|www\.\S+")
+_ISBN_RE = re.compile(r"\bISBN[-\s]*[\d\-Xx]{10,17}\b", re.IGNORECASE)
+
+# ---------------------------------------------------------------------------
+# Spanish Bible book abbreviation expansion
+# ---------------------------------------------------------------------------
+# Spoken-Spanish form of biblical book references. Numbered books expand to
+# "Primera de…", "Segunda de…" because that reads naturally in audiobook form.
+_BIBLE_BOOKS: dict[str, str] = {
+    # Old Testament
+    "Gn": "Génesis", "Gén": "Génesis", "Gen": "Génesis",
+    "Ex": "Éxodo", "Éx": "Éxodo", "Éxo": "Éxodo",
+    "Lv": "Levítico", "Lev": "Levítico",
+    "Nm": "Números", "Núm": "Números", "Num": "Números",
+    "Dt": "Deuteronomio", "Deut": "Deuteronomio", "Deu": "Deuteronomio",
+    "Jos": "Josué",
+    "Jue": "Jueces", "Jc": "Jueces",
+    "Rt": "Rut",
+    "1 S": "Primera de Samuel", "1S": "Primera de Samuel", "1 Sa": "Primera de Samuel", "1Sa": "Primera de Samuel",
+    "2 S": "Segunda de Samuel", "2S": "Segunda de Samuel", "2 Sa": "Segunda de Samuel", "2Sa": "Segunda de Samuel",
+    "1 R": "Primera de Reyes", "1R": "Primera de Reyes", "1 Re": "Primera de Reyes",
+    "2 R": "Segunda de Reyes", "2R": "Segunda de Reyes", "2 Re": "Segunda de Reyes",
+    "1 Cr": "Primera de Crónicas", "1Cr": "Primera de Crónicas",
+    "2 Cr": "Segunda de Crónicas", "2Cr": "Segunda de Crónicas",
+    "Esd": "Esdras",
+    "Neh": "Nehemías",
+    "Est": "Ester",
+    "Job": "Job",
+    "Sal": "Salmos", "Sl": "Salmos", "Sal": "Salmos",
+    "Pr": "Proverbios", "Prov": "Proverbios", "Pro": "Proverbios",
+    "Ec": "Eclesiastés", "Ecl": "Eclesiastés",
+    "Cnt": "Cantares", "Cant": "Cantares",
+    "Is": "Isaías", "Isa": "Isaías",
+    "Jer": "Jeremías",
+    "Lm": "Lamentaciones", "Lam": "Lamentaciones",
+    "Ez": "Ezequiel", "Eze": "Ezequiel",
+    "Dn": "Daniel", "Dan": "Daniel",
+    "Os": "Oseas",
+    "Jl": "Joel",
+    "Am": "Amós",
+    "Abd": "Abdías",
+    "Jon": "Jonás",
+    "Mi": "Miqueas", "Miq": "Miqueas",
+    "Nah": "Nahúm",
+    "Hab": "Habacuc",
+    "Sof": "Sofonías",
+    "Hag": "Hageo",
+    "Zac": "Zacarías",
+    "Mal": "Malaquías",
+    # New Testament
+    "Mt": "Mateo", "Mat": "Mateo",
+    "Mr": "Marcos", "Mc": "Marcos", "Mar": "Marcos",
+    "Lc": "Lucas", "Luc": "Lucas",
+    "Jn": "Juan", "Jua": "Juan",
+    "Hch": "Hechos", "Hch.": "Hechos",
+    "Ro": "Romanos", "Rom": "Romanos", "Rm": "Romanos",
+    "1 Co": "Primera de Corintios", "1Co": "Primera de Corintios", "1 Cor": "Primera de Corintios",
+    "2 Co": "Segunda de Corintios", "2Co": "Segunda de Corintios", "2 Cor": "Segunda de Corintios",
+    "Gá": "Gálatas", "Ga": "Gálatas", "Gal": "Gálatas",
+    "Ef": "Efesios",
+    "Fil": "Filipenses", "Flp": "Filipenses",
+    "Col": "Colosenses",
+    "1 Ts": "Primera de Tesalonicenses", "1Ts": "Primera de Tesalonicenses", "1 Tes": "Primera de Tesalonicenses",
+    "2 Ts": "Segunda de Tesalonicenses", "2Ts": "Segunda de Tesalonicenses", "2 Tes": "Segunda de Tesalonicenses",
+    "1 Ti": "Primera de Timoteo", "1Ti": "Primera de Timoteo", "1 Tim": "Primera de Timoteo",
+    "2 Ti": "Segunda de Timoteo", "2Ti": "Segunda de Timoteo", "2 Tim": "Segunda de Timoteo",
+    "Tit": "Tito", "Tt": "Tito",
+    "Flm": "Filemón", "Filem": "Filemón",
+    "Heb": "Hebreos", "He": "Hebreos",
+    "Stg": "Santiago", "Sant": "Santiago",
+    "1 P": "Primera de Pedro", "1P": "Primera de Pedro", "1 Pe": "Primera de Pedro", "1Pe": "Primera de Pedro",
+    "2 P": "Segunda de Pedro", "2P": "Segunda de Pedro", "2 Pe": "Segunda de Pedro", "2Pe": "Segunda de Pedro",
+    "1 Jn": "Primera de Juan", "1Jn": "Primera de Juan",
+    "2 Jn": "Segunda de Juan", "2Jn": "Segunda de Juan",
+    "3 Jn": "Tercera de Juan", "3Jn": "Tercera de Juan",
+    "Jud": "Judas",
+    "Ap": "Apocalipsis", "Apoc": "Apocalipsis",
+}
+
+
+def _build_bible_re() -> re.Pattern:
+    """Compile a regex that matches any abbreviated Bible reference.
+
+    Longest abbreviations first so "1 Co" wins over "1 C", "Gen" over "Gn", etc.
+    Captures: book, chapter, verses (with optional ranges/lists).
+    """
+    abbrevs = sorted(_BIBLE_BOOKS.keys(), key=len, reverse=True)
+    # Escape and join. Word boundaries (\b) don't play well with leading digits
+    # like "1 Co", so we anchor with a lookbehind for non-alphanumeric.
+    abbrev_alt = "|".join(re.escape(a) for a in abbrevs)
+    pattern = (
+        r"(?<![A-Za-zÁÉÍÓÚÑáéíóúñ0-9])"  # don't match mid-word
+        rf"({abbrev_alt})"                # book abbrev
+        r"(?:\.\s*|\s+)"                   # period+optional-space OR mandatory space
+        r"(\d{1,3})"                       # chapter
+        r":"                                # separator
+        r"(\d{1,3}(?:\s*[\-–]\s*\d{1,3})?(?:\s*,\s*\d{1,3}(?:\s*[\-–]\s*\d{1,3})?)*)"
+    )
+    return re.compile(pattern)
+
+
+_BIBLE_RE = _build_bible_re()
+
+
+def _expand_bible_refs(text: str) -> str:
+    """Expand abbreviated Bible references to their spoken Spanish form.
+
+    Examples:
+        "Mt 5:3"        → "Mateo 5, 3"
+        "Ro 8:28-30"    → "Romanos 8, 28 al 30"
+        "1 Co 13:4-7"   → "Primera de Corintios 13, 4 al 7"
+    """
+    def _replace(match: re.Match) -> str:
+        book = _BIBLE_BOOKS[match.group(1)]
+        chapter = match.group(2)
+        verses = match.group(3)
+        # Convert hyphens/en-dashes in ranges to " al " for natural Spanish reading
+        verses = re.sub(r"\s*[\-–]\s*", " al ", verses)
+        return f"{book} {chapter}, {verses}"
+
+    return _BIBLE_RE.sub(_replace, text)
+
 
 def clean_text(raw: str) -> str:
     text = raw.translate(_LIGATURES)
     text = _HYPHEN_BREAK.sub(r"\1\2", text)
+    text = _URL_RE.sub("", text)
+    text = _ISBN_RE.sub("", text)
+    text = _expand_bible_refs(text)
     text = _LONE_NUMBER.sub("", text)
     text = _WHITESPACE.sub(" ", text)
     text = _MULTI_NEWLINE.sub("\n\n", text)
@@ -82,6 +208,16 @@ _CHAPTER_RE = re.compile(
 )
 
 
+def _is_drop_cap(block: dict) -> bool:
+    """True if this block is a decorative drop-cap letter (1–3 chars, oversized)."""
+    text = block["text"].strip()
+    size = block["size"]
+    body = block["body_size"]
+    if len(text) > 3 or not text.isalpha():
+        return False
+    return size > body * 1.5
+
+
 def _is_heading(block: dict) -> bool:
     """True if this block starts a new chapter."""
     size = block["size"]
@@ -89,6 +225,9 @@ def _is_heading(block: dict) -> bool:
     max_size = block.get("max_size", size)
     text = block["text"].strip()
     if not text:
+        return False
+    # Drop caps look like top-tier headings size-wise but aren't real headings.
+    if _is_drop_cap(block):
         return False
     # Top-tier heading: within 10% of the largest font in the document AND
     # comfortably above body text. This filters out section sub-headings.
@@ -106,8 +245,8 @@ def _is_subheading(block: dict) -> bool:
     size = block["size"]
     body = block["body_size"]
     text = block["text"].strip()
-    if not text:
-        return False
+    if not text or len(text) <= 3:
+        return False  # Skip drop caps and stray punctuation
     return size > body * 1.15 and not _is_heading(block)
 
 
@@ -120,13 +259,29 @@ def detect_chapters(blocks: List[dict]) -> List[Chapter]:
     chapters: List[Chapter] = []
     current: Chapter | None = None
     in_title = False  # Are we still accumulating the current chapter's title?
+    pending_drop_cap = ""  # Decorative initial-letter waiting to be re-attached
 
     for block in blocks:
+        # Footnote-sized blocks are noise for TTS; drop them entirely.
+        if block.get("is_footnote"):
+            continue
+
+        if _is_drop_cap(block):
+            # Stash the letter; it'll be prepended to the next body block.
+            pending_drop_cap = block["text"].strip()
+            in_title = False
+            continue
+
         if _is_heading(block):
             if current is not None:
                 chapters.append(current)
             current = Chapter(title=_heading_title(block["text"]))
             in_title = True
+            # NOTE: we deliberately do NOT clear pending_drop_cap here.
+            # In real PDFs the decorative drop-cap letter often appears as
+            # the FIRST block on the page, before the chapter heading. It
+            # semantically belongs to the chapter we're now starting, so
+            # we let it carry across to the first body block of the new chapter.
         elif in_title and current is not None and _is_subheading(block):
             # Subtitle / descriptive title following a chapter heading.
             # First subtitle gets an em-dash separator; later fragments
@@ -138,13 +293,21 @@ def detect_chapters(blocks: List[dict]) -> List[Chapter]:
             in_title = False
             if current is None:
                 current = Chapter(title="full_book")
-            current.text += block["text"] + "\n"
+            block_text = block["text"]
+            if pending_drop_cap:
+                block_text = pending_drop_cap + block_text
+                pending_drop_cap = ""
+            current.text += block_text + "\n"
 
     if current is not None:
         chapters.append(current)
 
     if len(chapters) < 2 and chapters:
-        chapters[0].title = "full_book"
+        # Only call it "full_book" if the lone heading was a heuristic guess.
+        # An explicit "Capítulo N" / "Chapter N" / "Parte N" should be respected.
+        first_line = chapters[0].title.split("\n")[0].strip()
+        if not _CHAPTER_RE.match(first_line):
+            chapters[0].title = "full_book"
 
     cleaned = []
     for ch in chapters:
@@ -160,6 +323,12 @@ def detect_chapters(blocks: List[dict]) -> List[Chapter]:
 # ---------------------------------------------------------------------------
 
 
+# A purely-numeric (with optional punctuation) span is the typical shape of a
+# superscript footnote marker. We discard such spans when they appear at a
+# smaller size than the surrounding text on the same line.
+_SUPERSCRIPT_MARKER_RE = re.compile(r"^\s*\d{1,3}[\s\.,;:]*$")
+
+
 def _extract_blocks(doc: fitz.Document) -> List[dict]:
     all_sizes: List[float] = []
     raw_blocks: List[dict] = []
@@ -172,10 +341,25 @@ def _extract_blocks(doc: fitz.Document) -> List[dict]:
             text_parts: List[str] = []
             sizes: List[float] = []
             for line in block.get("lines", []):
+                # Determine the "primary" font size on this line so we can
+                # spot superscript markers as smaller spans within it.
+                line_sizes = [
+                    float(s["size"]) for s in line.get("spans", [])
+                    if s.get("size")
+                ]
+                primary_size = max(line_sizes) if line_sizes else 12.0
                 for span in line.get("spans", []):
-                    text_parts.append(span.get("text", ""))
+                    span_text = span.get("text", "")
+                    span_size = float(span.get("size") or primary_size)
+                    # Drop in-line superscript footnote markers (small, numeric).
+                    if (
+                        span_size < primary_size * 0.85
+                        and _SUPERSCRIPT_MARKER_RE.match(span_text)
+                    ):
+                        continue
+                    text_parts.append(span_text)
                     if span.get("size"):
-                        sizes.append(float(span["size"]))
+                        sizes.append(span_size)
             if not text_parts:
                 continue
             avg_size = statistics.mean(sizes) if sizes else 12.0
@@ -187,6 +371,8 @@ def _extract_blocks(doc: fitz.Document) -> List[dict]:
     for b in raw_blocks:
         b["body_size"] = body_size
         b["max_size"] = max_size
+        # Footnote blocks: significantly smaller than body text.
+        b["is_footnote"] = b["size"] < body_size * 0.85
 
     return raw_blocks
 
