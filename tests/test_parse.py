@@ -3,7 +3,14 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from tts_book import clean_text, detect_chapters, Chapter, _expand_bible_refs
+from tts_book import (
+    clean_text,
+    detect_chapters,
+    Chapter,
+    _expand_bible_refs,
+    _split_block_by_size,
+    _line_text_and_size,
+)
 
 
 def test_clean_text_dehyphenates():
@@ -20,6 +27,26 @@ def test_clean_text_strips_lone_page_numbers():
 def test_clean_text_fixes_ligatures():
     raw = "ﬁlter and ﬂow"
     assert clean_text(raw) == "filter and flow"
+
+
+def test_clean_text_strips_trailing_footnote_refs():
+    """A digit attached to sentence-ending punctuation is a footnote ref."""
+    raw = "Era importante.5 El siguiente punto.12 Y otro?34 Final."
+    out = clean_text(raw)
+    assert "importante.5" not in out
+    assert "punto.12" not in out
+    assert "otro?34" not in out
+    assert "importante." in out
+    assert "punto." in out
+
+
+def test_clean_text_strips_unicode_superscripts():
+    raw = "El autor¹ menciona que² esto es importante³."
+    out = clean_text(raw)
+    assert "¹" not in out
+    assert "²" not in out
+    assert "³" not in out
+    assert "El autor" in out
 
 
 def test_clean_text_strips_urls_and_isbns():
@@ -128,6 +155,76 @@ def test_detect_chapters_merges_subtitle_into_title():
     assert chapters[1].title == "Capítulo 2 — El Desarrollo"
     # Subtitle should NOT appear in the body text
     assert "La Consejería y la Teología" not in chapters[0].text
+
+
+def test_split_block_by_size_separates_heading_from_body():
+    """A PDF block with a heading line followed by body lines should split."""
+    block = {
+        "lines": [
+            {"spans": [{"text": "La Naturaleza de la Teología", "size": 21.0}]},
+            {"spans": [{"text": "No estaremos listos para comprender la importancia", "size": 15.0}]},
+            {"spans": [{"text": "teológica de la consejería hasta que hayamos", "size": 15.0}]},
+        ]
+    }
+    groups = _split_block_by_size(block)
+    assert len(groups) == 2
+    heading_text, heading_size = groups[0]
+    body_text, body_size = groups[1]
+    assert heading_text == "La Naturaleza de la Teología"
+    assert heading_size == 21.0
+    # Body lines joined with a space — fixes word-jamming at line wraps
+    assert body_text == "No estaremos listos para comprender la importancia teológica de la consejería hasta que hayamos"
+    assert body_size == 15.0
+
+
+def test_split_block_by_size_groups_consecutive_same_size_lines():
+    """Lines at the same size collapse into one logical block with space joins."""
+    block = {
+        "lines": [
+            {"spans": [{"text": "primera", "size": 15.0}]},
+            {"spans": [{"text": "oración del libro.", "size": 15.0}]},
+        ]
+    }
+    groups = _split_block_by_size(block)
+    assert len(groups) == 1
+    text, size = groups[0]
+    # No word-jamming: "primera" + "oración" → "primera oración"
+    assert text == "primera oración del libro."
+
+
+def test_line_text_drops_same_size_pure_digit_after_punctuation():
+    """An inline footnote marker at body size after '.': 'sí.' + '1' → 'sí.'"""
+    line = {
+        "spans": [
+            {"text": "los dos no tienen mucho que ver entre sí.", "size": 15.0},
+            {"text": "1", "size": 15.0},
+        ]
+    }
+    text, size = _line_text_and_size(line)
+    assert text == "los dos no tienen mucho que ver entre sí."
+    assert size == 15.0
+
+
+def test_detect_chapters_section_heading_gets_paragraph_break():
+    """A mid-chapter subheading-size block should be wrapped with paragraph
+    breaks and end with a period so the TTS pauses naturally."""
+    blocks = [
+        {"text": "Capítulo 1", "size": 25.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+        {"text": "La consejería es una disciplina teológica. Punto final.", "size": 15.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+        # Section heading mid-chapter — bigger than body, smaller than chapter heading
+        {"text": "La Naturaleza de la Teología", "size": 21.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+        # Body continues
+        {"text": "No estaremos listos para comprender la importancia teológica.", "size": 15.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+    ]
+    chapters = detect_chapters(blocks)
+    assert len(chapters) == 1
+    text = chapters[0].text
+    # The heading text appears...
+    assert "La Naturaleza de la Teología" in text
+    # ...and is followed by a period (added because the heading had none)
+    assert "La Naturaleza de la Teología." in text
+    # ...and a paragraph break separates it from the next body line
+    assert "Teología.\n\nNo estaremos" in text or "Teología.\n\n" in text
 
 
 def test_detect_chapters_skips_footnote_blocks():

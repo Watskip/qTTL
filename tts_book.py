@@ -54,11 +54,20 @@ _LIGATURES = str.maketrans(
         "–": "-",    # –
         "—": "-",    # —
         "…": "...",  # …
+        # Drop Unicode superscript digits (typeset footnote markers).
+        "⁰": "", "¹": "", "²": "", "³": "", "⁴": "",
+        "⁵": "", "⁶": "", "⁷": "", "⁸": "", "⁹": "",
     }
 )
 
 _LONE_NUMBER = re.compile(r"^\s*\d{1,4}\s*$", re.MULTILINE)
-_HYPHEN_BREAK = re.compile(r"(\w+)-\n(\w+)")
+# Hyphenated word broken across a line wrap. After joining lines with a space
+# we see "pro- ceso" — patch back to "proceso".
+_HYPHEN_BREAK = re.compile(r"(\w+)-\s+(\w+)")
+# Trailing footnote reference: a sentence ends with ``.`` then a small number
+# right against the punctuation (e.g. "...entre sí.1"). Strip the digit when
+# followed by whitespace, newline, or end of text.
+_TRAILING_FOOTNOTE_REF = re.compile(r"([.!?»\)])\d{1,3}(?=\s|$)")
 _WHITESPACE = re.compile(r"[ \t]+")
 _MULTI_NEWLINE = re.compile(r"\n{3,}")
 
@@ -189,6 +198,7 @@ def _expand_bible_refs(text: str) -> str:
 def clean_text(raw: str) -> str:
     text = raw.translate(_LIGATURES)
     text = _HYPHEN_BREAK.sub(r"\1\2", text)
+    text = _TRAILING_FOOTNOTE_REF.sub(r"\1", text)
     text = _URL_RE.sub("", text)
     text = _ISBN_RE.sub("", text)
     text = _expand_bible_refs(text)
@@ -241,13 +251,35 @@ def _is_heading(block: dict) -> bool:
 
 
 def _is_subheading(block: dict) -> bool:
-    """True if this block is a title-continuation (bigger than body but not a chapter)."""
+    """Mid-tier sized block — used both as title-continuation and as section heading.
+
+    Whether it's interpreted as a *subtitle* of the current chapter or as a
+    *section heading* mid-chapter is decided by the caller, based on whether
+    we're still accumulating the chapter title.
+    """
     size = block["size"]
     body = block["body_size"]
     text = block["text"].strip()
     if not text or len(text) <= 3:
         return False  # Skip drop caps and stray punctuation
+    # Keep section headings reasonably short; a long block at slightly-larger
+    # font is more likely a stylistic paragraph than a heading.
+    if len(text) > 200:
+        return False
     return size > body * 1.15 and not _is_heading(block)
+
+
+def _ensure_terminal_punctuation(text: str) -> str:
+    """Add a period if the text doesn't already end with a sentence terminator.
+
+    Section headings often have no trailing punctuation, which makes TTS run
+    them straight into the next sentence. A trailing period gives the engine
+    a natural pause.
+    """
+    stripped = text.rstrip()
+    if stripped and stripped[-1] not in ".!?:":
+        return stripped + "."
+    return stripped
 
 
 def _heading_title(text: str, max_len: int = 100) -> str:
@@ -289,6 +321,11 @@ def detect_chapters(blocks: List[dict]) -> List[Chapter]:
             extra = _heading_title(block["text"])
             sep = " — " if " — " not in current.title else " "
             current.title = _heading_title(current.title + sep + extra)
+        elif current is not None and _is_subheading(block):
+            # Mid-chapter section heading. Surround with paragraph breaks and
+            # make sure it ends with a terminator so the TTS pauses naturally.
+            section = _ensure_terminal_punctuation(block["text"].strip())
+            current.text += "\n\n" + section + "\n\n"
         else:
             in_title = False
             if current is None:
@@ -297,7 +334,10 @@ def detect_chapters(blocks: List[dict]) -> List[Chapter]:
             if pending_drop_cap:
                 block_text = pending_drop_cap + block_text
                 pending_drop_cap = ""
-            current.text += block_text + "\n"
+            # Paragraph break between body blocks gives the TTS sentence-level
+            # pauses and also lets the spec writer / human editor read the
+            # text more easily.
+            current.text += block_text + "\n\n"
 
     if current is not None:
         chapters.append(current)
@@ -327,6 +367,73 @@ def detect_chapters(blocks: List[dict]) -> List[Chapter]:
 # superscript footnote marker. We discard such spans when they appear at a
 # smaller size than the surrounding text on the same line.
 _SUPERSCRIPT_MARKER_RE = re.compile(r"^\s*\d{1,3}[\s\.,;:]*$")
+# A standalone digit run that is plausibly a footnote reference number when it
+# appears at the end of a line and follows sentence-ending punctuation.
+_PURE_DIGITS_RE = re.compile(r"^\s*\d{1,3}\s*$")
+# Footnote *text* blocks typically start with "1. ", "2. ", etc.
+_FOOTNOTE_TEXT_RE = re.compile(r"^\s*\d{1,3}\.\s+[A-ZÁÉÍÓÚÑa-záéíóúñ]")
+
+
+def _line_text_and_size(line: dict) -> tuple[str, float]:
+    """Join a line's spans into one string, dropping inline superscript markers.
+
+    Returns (text, primary_font_size). The primary size is the largest span
+    size on the line — small numeric spans (footnote markers) are discarded
+    when surrounded by larger text.
+    """
+    spans = line.get("spans", [])
+    line_sizes = [float(s["size"]) for s in spans if s.get("size")]
+    primary_size = max(line_sizes) if line_sizes else 12.0
+
+    kept: List[str] = []
+    prev_kept_text = ""
+    for span in spans:
+        text = span.get("text", "")
+        size = float(span.get("size") or primary_size)
+        # Drop smaller numeric superscripts (classic footnote markers).
+        if size < primary_size * 0.85 and _SUPERSCRIPT_MARKER_RE.match(text):
+            continue
+        # Drop same-size pure-digit spans that follow sentence-ending punctuation
+        # — e.g. ``"entre sí." + "1"`` where the marker shares the body font.
+        if (
+            _PURE_DIGITS_RE.match(text)
+            and prev_kept_text
+            and prev_kept_text.rstrip()[-1:] in '.!?»")'
+        ):
+            continue
+        kept.append(text)
+        prev_kept_text = text
+    return "".join(kept), primary_size
+
+
+def _split_block_by_size(block: dict) -> List[tuple[str, float]]:
+    """Split a PDF block into groups of consecutive same-size lines.
+
+    A single PDF block often mixes a section-heading line (larger font) with
+    the body text below it. Treating the whole block as one unit causes the
+    heading to be glued onto the body. We split by font size so that headings
+    and body paragraphs become independent logical blocks.
+
+    Within each group, lines are joined with a single space — this also fixes
+    word-jamming (e.g. "primera" + "oración" → "primera oración") because PDF
+    line wrapping doesn't preserve trailing whitespace.
+    """
+    groups: List[tuple[List[str], float]] = []  # (lines, group_size)
+    for line in block.get("lines", []):
+        line_text, line_size = _line_text_and_size(line)
+        if not line_text.strip():
+            continue
+        # Start a new group when the size shifts meaningfully.
+        if groups and abs(line_size - groups[-1][1]) < 0.5:
+            groups[-1][0].append(line_text)
+        else:
+            groups.append(([line_text], line_size))
+
+    return [
+        (" ".join(s.strip() for s in lines).strip(), size)
+        for lines, size in groups
+        if any(s.strip() for s in lines)
+    ]
 
 
 def _extract_blocks(doc: fitz.Document) -> List[dict]:
@@ -334,45 +441,39 @@ def _extract_blocks(doc: fitz.Document) -> List[dict]:
     raw_blocks: List[dict] = []
 
     for page in doc:
+        page_height = float(page.rect.height) or 792.0
         blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
         for block in blocks:
             if block.get("type") != 0:
                 continue
-            text_parts: List[str] = []
-            sizes: List[float] = []
-            for line in block.get("lines", []):
-                # Determine the "primary" font size on this line so we can
-                # spot superscript markers as smaller spans within it.
-                line_sizes = [
-                    float(s["size"]) for s in line.get("spans", [])
-                    if s.get("size")
-                ]
-                primary_size = max(line_sizes) if line_sizes else 12.0
-                for span in line.get("spans", []):
-                    span_text = span.get("text", "")
-                    span_size = float(span.get("size") or primary_size)
-                    # Drop in-line superscript footnote markers (small, numeric).
-                    if (
-                        span_size < primary_size * 0.85
-                        and _SUPERSCRIPT_MARKER_RE.match(span_text)
-                    ):
-                        continue
-                    text_parts.append(span_text)
-                    if span.get("size"):
-                        sizes.append(span_size)
-            if not text_parts:
-                continue
-            avg_size = statistics.mean(sizes) if sizes else 12.0
-            all_sizes.extend(sizes)
-            raw_blocks.append({"text": "".join(text_parts), "size": avg_size})
+            bbox = block.get("bbox", (0.0, 0.0, 0.0, 0.0))
+            y_top = float(bbox[1])
+            for text, size in _split_block_by_size(block):
+                raw_blocks.append({
+                    "text": text,
+                    "size": size,
+                    "y_top": y_top,
+                    "page_height": page_height,
+                })
+                all_sizes.append(size)
 
     body_size = statistics.median(all_sizes) if all_sizes else 12.0
     max_size = max(all_sizes) if all_sizes else body_size
     for b in raw_blocks:
         b["body_size"] = body_size
         b["max_size"] = max_size
-        # Footnote blocks: significantly smaller than body text.
-        b["is_footnote"] = b["size"] < body_size * 0.85
+        # Position: True if block starts in the bottom quarter of the page.
+        in_bottom = b["y_top"] > b["page_height"] * 0.75
+        # Footnote: small text anywhere, OR bottom-of-page block that looks
+        # like a numbered footnote entry ("1. Author, Title…").
+        b["is_footnote"] = (
+            b["size"] < body_size * 0.85
+            or (
+                in_bottom
+                and b["size"] < body_size * 1.05
+                and bool(_FOOTNOTE_TEXT_RE.match(b["text"]))
+            )
+        )
 
     return raw_blocks
 
