@@ -205,6 +205,37 @@ def test_line_text_drops_same_size_pure_digit_after_punctuation():
     assert size == 15.0
 
 
+def test_detect_chapters_merges_mid_sentence_split():
+    """A block ending mid-sentence (no terminator) merges with the next as one paragraph."""
+    blocks = [
+        {"text": "Capítulo 1", "size": 25.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+        # First body block ends mid-sentence on "y que" (no terminator)
+        {"text": "los ministros lo que la psicología es para los consejeros, y que", "size": 15.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+        # Second block is the rest of the same sentence
+        {"text": "los dos realmente no tienen mucho que ver entre sí.", "size": 15.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+        # Third block is a new paragraph (starts after the period)
+        {"text": "Los cristianos nunca han creído.", "size": 15.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+    ]
+    chapters = detect_chapters(blocks)
+    assert len(chapters) == 1
+    text = chapters[0].text
+    # Mid-sentence split is merged with a space
+    assert "y que los dos realmente no tienen" in text
+    # Real paragraph break is preserved
+    assert "entre sí.\n\nLos cristianos" in text
+
+
+def test_detect_chapters_preserves_real_paragraph_breaks():
+    """Two blocks where the first ends with a terminator stay as separate paragraphs."""
+    blocks = [
+        {"text": "Capítulo 1", "size": 25.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+        {"text": "Primer párrafo completo.", "size": 15.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+        {"text": "Segundo párrafo independiente.", "size": 15.0, "body_size": 15.0, "max_size": 25.0, "is_footnote": False},
+    ]
+    chapters = detect_chapters(blocks)
+    assert "Primer párrafo completo.\n\nSegundo párrafo" in chapters[0].text
+
+
 def test_detect_chapters_section_heading_gets_paragraph_break():
     """A mid-chapter subheading-size block should be wrapped with paragraph
     breaks and end with a period so the TTS pauses naturally."""

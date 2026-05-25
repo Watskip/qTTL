@@ -217,6 +217,11 @@ _CHAPTER_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+# A block whose accumulated text ends in one of these characters is treated as
+# having finished a sentence. A trailing closing-quote follows the punctuation
+# in Spanish prose ("...así dijo Pablo."), so we include it as well.
+_PARAGRAPH_TERMINATORS = (".", "!", "?", ":", '"', "»", "”", "…")
+
 
 def _is_drop_cap(block: dict) -> bool:
     """True if this block is a decorative drop-cap letter (1–3 chars, oversized)."""
@@ -334,10 +339,19 @@ def detect_chapters(blocks: List[dict]) -> List[Chapter]:
             if pending_drop_cap:
                 block_text = pending_drop_cap + block_text
                 pending_drop_cap = ""
-            # Paragraph break between body blocks gives the TTS sentence-level
-            # pauses and also lets the spec writer / human editor read the
-            # text more easily.
-            current.text += block_text + "\n\n"
+            # Smart paragraph join: PyMuPDF splits text at *layout* boundaries
+            # (column wraps, page breaks, places where a footnote interrupted),
+            # which do NOT always coincide with paragraph boundaries. If the
+            # previous content ended mid-sentence (no terminator), the next
+            # block is the rest of that sentence — join with a single space.
+            # Otherwise it's a real paragraph break.
+            if not current.text:
+                sep = ""
+            elif current.text.rstrip().endswith(_PARAGRAPH_TERMINATORS):
+                sep = "\n\n"
+            else:
+                sep = " "
+            current.text += sep + block_text
 
     if current is not None:
         chapters.append(current)
