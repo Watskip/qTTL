@@ -222,6 +222,17 @@ _CHAPTER_RE = re.compile(
 # in Spanish prose ("...así dijo Pablo."), so we include it as well.
 _PARAGRAPH_TERMINATORS = (".", "!", "?", ":", '"', "»", "”", "…")
 
+# A heading whose entire text is a bare chapter number ("1", "12.") is more
+# useful to a listener if expanded to "Capítulo N".
+_BARE_CHAPTER_NUMBER = re.compile(r"^\s*(\d{1,3})\.?\s*$")
+
+
+def _normalize_heading(text: str) -> str:
+    m = _BARE_CHAPTER_NUMBER.match(text)
+    if m:
+        return f"Capítulo {m.group(1)}"
+    return text
+
 
 def _is_drop_cap(block: dict) -> bool:
     """True if this block is a decorative drop-cap letter (1–3 chars, oversized)."""
@@ -310,9 +321,18 @@ def detect_chapters(blocks: List[dict]) -> List[Chapter]:
             continue
 
         if _is_heading(block):
-            if current is not None:
-                chapters.append(current)
-            current = Chapter(title=_heading_title(block["text"]))
+            heading_text = _heading_title(_normalize_heading(block["text"]))
+            if current is not None and not current.text:
+                # The current chapter has no body yet — this isn't a NEW
+                # chapter, it's the continuation of the heading across
+                # multiple top-tier blocks (e.g. "1" + "Comprendiendo la
+                # Importancia de la Iglesia" + "Local"). Merge them.
+                sep = " — " if " — " not in current.title else " "
+                current.title = _heading_title(current.title + sep + heading_text)
+            else:
+                if current is not None:
+                    chapters.append(current)
+                current = Chapter(title=heading_text)
             in_title = True
             # NOTE: we deliberately do NOT clear pending_drop_cap here.
             # In real PDFs the decorative drop-cap letter often appears as

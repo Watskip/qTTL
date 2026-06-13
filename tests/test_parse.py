@@ -205,6 +205,39 @@ def test_line_text_drops_same_size_pure_digit_after_punctuation():
     assert size == 15.0
 
 
+def test_detect_chapters_merges_consecutive_top_tier_headings():
+    """Same-size top-tier blocks with no body in between are one wrapped title.
+
+    Example from a real PDF: '1' / 'Comprendiendo la Importancia de la Iglesia' /
+    'Local' — all at size 20.6 — should merge into a single chapter title.
+    """
+    blocks = [
+        {"text": "1", "size": 20.6, "body_size": 15.0, "max_size": 20.6, "is_footnote": False},
+        {"text": "Comprendiendo la Importancia de la Iglesia", "size": 20.6, "body_size": 15.0, "max_size": 20.6, "is_footnote": False},
+        {"text": "Local", "size": 20.6, "body_size": 15.0, "max_size": 20.6, "is_footnote": False},
+        {"text": "JESÚS SÍ! IGLESIA NO! Así decía un cartel.", "size": 15.0, "body_size": 15.0, "max_size": 20.6, "is_footnote": False},
+    ]
+    chapters = detect_chapters(blocks)
+    assert len(chapters) == 1
+    # Bare "1" was normalized to "Capítulo 1", then subsequent headings appended
+    assert chapters[0].title == "Capítulo 1 — Comprendiendo la Importancia de la Iglesia Local"
+    assert "JESÚS SÍ" in chapters[0].text
+
+
+def test_detect_chapters_top_tier_after_body_starts_new_chapter():
+    """After body text exists, a top-tier heading still starts a new chapter."""
+    blocks = [
+        {"text": "Capítulo 1", "size": 20.0, "body_size": 15.0, "max_size": 20.0, "is_footnote": False},
+        {"text": "Texto del primer capítulo.", "size": 15.0, "body_size": 15.0, "max_size": 20.0, "is_footnote": False},
+        {"text": "Capítulo 2", "size": 20.0, "body_size": 15.0, "max_size": 20.0, "is_footnote": False},
+        {"text": "Texto del segundo capítulo.", "size": 15.0, "body_size": 15.0, "max_size": 20.0, "is_footnote": False},
+    ]
+    chapters = detect_chapters(blocks)
+    assert len(chapters) == 2
+    assert chapters[0].title == "Capítulo 1"
+    assert chapters[1].title == "Capítulo 2"
+
+
 def test_detect_chapters_merges_mid_sentence_split():
     """A block ending mid-sentence (no terminator) merges with the next as one paragraph."""
     blocks = [
